@@ -8,7 +8,10 @@ this game are not the older stock layout of:
 
 FarFarWest serializes:
 
-    name, type, type-descriptor, int32 value_size, uint8 terminator, value
+    name, type, type-descriptor, int32 value_size, uint8 tag flags, value
+
+UE 5.8 BoolProperty uses size 0 and stores true as tag flags 0x10 (16). Older
+saves use tag flags 0 plus a 1-byte boolean payload.
 
 The descriptor records property metadata such as struct/enum paths. We parse it
 enough to expose readable values, and preserve the raw descriptor bytes so a
@@ -250,8 +253,9 @@ def _read_property(r: Reader, name: str) -> dict[str, Any]:
     meta_raw = bytes(r.b[meta_start:r.p])
     size = r.i32()
     terminator = r.u8()
-    if terminator != 0:
-        raise ValueError(f"expected 0 terminator for {name}, got {terminator}")
+    # 0 = no flags (and a payload byte for older bools). 16 = UE 5.8 BoolTrue.
+    if terminator not in (0, 16):
+        raise ValueError(f"expected 0 or 16 terminator for {name}, got {terminator}")
 
     value_start = r.p
     value_end = value_start + size
@@ -267,11 +271,13 @@ def _read_property(r: Reader, name: str) -> dict[str, Any]:
         "_meta": meta,
         "_meta_raw": _b64(meta_raw),
         "_raw_value": _b64(raw_bytes),
+        "_tag_flags": terminator,
     }
     _flatten_meta(p, meta)
 
     try:
-        p["value"] = _read_value(r, type_, meta, size)
+        val = _read_value(r, type_, meta, size)
+        p["value"] = (terminator == 16) if (type_ == "BoolProperty" and size == 0) else val
     except Exception as exc:
         r.p = value_start
         p["_raw"] = _b64(r.read(size))
@@ -305,6 +311,8 @@ def _flatten_meta(p: dict[str, Any], meta: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 def _read_value(r: Reader, type_: str, meta: dict[str, Any], size: int) -> Any:
     if type_ == "BoolProperty":
+        if size == 0:
+            return None
         return r.u8() != 0
     if type_ == "ByteProperty":
         if size == 1:
@@ -438,8 +446,11 @@ def _write_property(w: Writer, p: dict[str, Any]):
     w.fstring(type_)
     value = _write_value_bytes(p)
     w.write(_unb64(p["_meta_raw"]))
+    flags = p.get("_tag_flags", 0)
+    if type_ == "BoolProperty" and p.get("_size", len(value)) == 0:
+        flags = 16 if p.get("value") else 0
     w.i32(len(value))
-    w.u8(0)
+    w.u8(flags)
     w.write(value)
 
 
@@ -452,14 +463,18 @@ def _write_value_bytes(p: dict[str, Any]) -> bytes:
             raw[:4] = struct.pack("<i", int(p["value"]))
             return bytes(raw)
     w = Writer()
-    _write_value(w, p["_type"], p.get("_meta", {}), p["value"])
+    _write_value(w, p["_type"], p.get("_meta", {}), p["value"], p)
     if "_value_trailing" in p:
         w.write(_unb64(p["_value_trailing"]))
     return w.getvalue()
 
 
-def _write_value(w: Writer, type_: str, meta: dict[str, Any], value: Any):
+def _write_value(w: Writer, type_: str, meta: dict[str, Any], value: Any, p: dict[str, Any] | None = None):
+    if p is None:
+        p = {}
     if type_ == "BoolProperty":
+        if p.get("_size", 1) == 0:
+            return
         w.u8(1 if value else 0)
     elif type_ == "ByteProperty":
         if isinstance(value, int):
